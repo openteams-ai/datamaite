@@ -167,10 +167,7 @@ def _check_destination(dest: Path, mode: str) -> list[Path]:  # noqa: C901 - loc
     ``ValueError`` for a ``mode="replace"`` destination that resolves to the
     filesystem root, or that contains (or equals) the current working
     directory or the home directory, or that is itself a symlink) but never
-    deletes anything. It exists so callers such as :func:`datamaite.
-    conversion.convert` can enforce the guardrail *before* paying the cost of
-    loading the source dataset, without risking a deletion ahead of a load
-    that might fail.
+    deletes anything. :func:`check_destination` is its public form.
     """
     exists = dest.exists()
     is_directory = dest.is_dir() if exists else False
@@ -217,6 +214,43 @@ def _check_destination(dest: Path, mode: str) -> list[Path]:  # noqa: C901 - loc
             "(append may leave stale files that a reload of the destination would pick up)."
         )
     return entries
+
+
+def check_destination(
+    dest: str | Path,
+    *,
+    mode: WriteMode | str = WriteMode.ERROR,
+    storage_options: dict[str, Any] | None = None,
+) -> WriteMode:
+    """Raise if :func:`write` would refuse ``dest`` under ``mode``, without touching it.
+
+    Runs the same mode and destination checks as :func:`write`, with the same
+    errors, but never creates, clears or writes anything. Use it to fail fast
+    before slow work such as loading a large source dataset:
+    :func:`datamaite.conversion.convert` calls it before loading. ``write()``
+    checks again before writing, so a destination that changes in between is
+    still caught.
+
+    Returns
+    -------
+    WriteMode
+        ``mode`` normalized to a :class:`~datamaite._types.WriteMode` member.
+
+    Raises
+    ------
+    ValueError
+        ``mode`` is not ``"error"``, ``"replace"`` or ``"append"``, or
+        ``mode="replace"`` would clear a protected location (the filesystem
+        root, a directory containing the home or current working directory, a
+        symlinked destination, or an object-store root).
+    NotADirectoryError
+        ``dest`` exists and is not a directory.
+    FileExistsError
+        ``dest`` is a non-empty directory and ``mode="error"``.
+    """
+    resolved_mode = _validate_mode(mode)
+    _check_destination(to_dataset_path(dest, storage_options), resolved_mode)
+    return WriteMode(resolved_mode)
 
 
 def _prepare_destination(dest: Path, mode: str) -> None:

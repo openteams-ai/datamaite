@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from datamaite import DatasetFormat, Task, convert, load_ic, load_od, write
+from datamaite import DatasetFormat, Task, WriteMode, convert, load_ic, load_od, write
 from datamaite._formats.huggingface_video_classification.loader import (
     load_huggingface_video_classification,
 )
@@ -21,7 +21,7 @@ from datamaite.loaders import load, load_mot
 from datamaite.model import BoxTrackDataset, VideoClassificationDataset
 from datamaite.object_detection import ObjectDetectionDataset
 from datamaite.records import ImageObjectDetectionSample, ObjectDetectionAnnotation
-from datamaite.writers import WriterKey, available_writer_keys, get_writer
+from datamaite.writers import WriterKey, available_writer_keys, check_destination, get_writer
 
 from .test_coco_writer import _coco_root
 from .test_coco_writer import _fingerprint as _od_fingerprint
@@ -607,6 +607,47 @@ class TestReplaceLeavesOnlyTheNewDatasetOtherTasks:
 
         reloaded = load_huggingface_video_classification(dest)
         assert _classification_fingerprint(reloaded) == _classification_fingerprint(expected)
+
+
+class TestCheckDestination:
+    """The public, non-destructive form of write()'s destination policy (#169)."""
+
+    @pytest.mark.parametrize(
+        ("mode", "expected"),
+        [("error", WriteMode.ERROR), (" Replace ", WriteMode.REPLACE), (WriteMode.APPEND, WriteMode.APPEND)],
+    )
+    def test_returns_normalized_mode(self, tmp_path: Path, mode: object, expected: WriteMode) -> None:
+        assert check_destination(tmp_path / "missing", mode=mode) is expected  # type: ignore[arg-type]
+
+    def test_rejects_unknown_mode(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="mode must be one of"):
+            check_destination(tmp_path, mode="overwrite")
+
+    def test_rejects_file_destination(self, tmp_path: Path) -> None:
+        dest = tmp_path / "file.txt"
+        dest.write_text("x", encoding="utf-8")
+        with pytest.raises(NotADirectoryError):
+            check_destination(dest)
+
+    def test_error_mode_refuses_non_empty_destination(self, tmp_path: Path) -> None:
+        (tmp_path / "stale.txt").write_text("old", encoding="utf-8")
+        with pytest.raises(FileExistsError, match="replace"):
+            check_destination(tmp_path)
+
+    def test_replace_and_append_never_modify_destination(self, tmp_path: Path) -> None:
+        (tmp_path / "stale.txt").write_text("old", encoding="utf-8")
+        check_destination(tmp_path, mode="replace")
+        check_destination(tmp_path, mode="append")
+        assert [p.name for p in tmp_path.iterdir()] == ["stale.txt"]
+        assert (tmp_path / "stale.txt").read_text(encoding="utf-8") == "old"
+
+    def test_replace_refuses_working_directory(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(ValueError, match="current working directory"):
+            check_destination(tmp_path, mode="replace")
+
+    def test_resolves_storage_options_destinations(self) -> None:
+        assert check_destination("memory://check-destination/empty", mode="error") is WriteMode.ERROR
 
 
 class TestConvertReplaceSourceOverlap:

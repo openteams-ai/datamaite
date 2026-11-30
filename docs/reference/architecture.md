@@ -1001,7 +1001,10 @@ flowchart TD
   either a `WriteMode` member or the equivalent string (see Destination policy).
 - **`convert(src, dest, *, ...)`** (`conversion.py`); keywords include
   `input_format`, `output_format`, `task`, `input_variant`, `output_variant`,
-  `mode`. End-to-end: `write(load(src, ...), dest, ...)`. It is
+  `mode`. End-to-end: `write(load(src, ...), dest, ...)`, using only the
+  public load/write API: it first calls `writers.check_destination(...)`, the
+  non-destructive form of `write()`'s destination policy, so a destination
+  `write()` would refuse fails before the source is loaded. It is
   task-closed; cross-task requests raise instead of fabricating data. Conversion
   is **same-task by default**: `convert` never changes task. Task-changing
   projections (e.g. MOT → video classification, #53) are separate, explicitly

@@ -43,6 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A "Building blocks" section in the architecture reference (#167): what
   load, validate, decode, write and convert each take and return, what each
   may import, and where transforms, adapters, decoders and validators plug in.
+- `datamaite.writers.check_destination(dest, mode=..., storage_options=...)`
+  runs `write()`'s mode and destination checks without changing anything, so
+  slow work can fail fast on a destination `write()` would refuse (#169).
+  `convert()` now uses it and is built only from public `load()` and `write()`;
+  its errors are unchanged.
 
 ### Changed
 

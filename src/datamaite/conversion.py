@@ -15,7 +15,7 @@ from datamaite._io import is_within
 from datamaite._types import DatasetFormat, Task, WriteMode
 from datamaite._upath import is_remote_path, to_dataset_path
 from datamaite.loaders import load
-from datamaite.writers import _check_destination, _validate_mode, write
+from datamaite.writers import check_destination, write
 
 
 def convert(
@@ -79,17 +79,15 @@ def convert(
     merged_writer_options = _merge_writer_options(write_options=write_options, writer_options=writer_options)
     if "mode" in merged_writer_options:
         raise ValueError("pass mode as a top-level convert() argument, not a writer option")
-    resolved_mode = _validate_mode(mode)
-    # Enforce the destination guardrail before loading `src`: a mistaken
+    # Check the destination before loading `src`: a mistaken
     # convert(big_src, non_empty_dest) should fail fast rather than paying the
-    # full load cost first. This check is non-destructive (no deletion) -- the
-    # actual clearing for mode="replace" happens later, inside write(), only
-    # after `src` has loaded successfully. That ordering matters: if we deleted
-    # here and the load then failed, dest would be wiped for nothing.
+    # full load cost first. The check never deletes anything -- the clearing
+    # for mode="replace" happens later, inside write(), only after `src` has
+    # loaded successfully, so a failed load never wipes dest for nothing.
     destination_options = merged_writer_options.get("storage_options")
-    resolved_dest = to_dataset_path(dest, destination_options)
-    _check_destination(resolved_dest, resolved_mode)
-    if resolved_mode == "replace":
+    resolved_mode = check_destination(dest, mode=mode, storage_options=destination_options)
+    if resolved_mode is WriteMode.REPLACE:
+        resolved_dest = to_dataset_path(dest, destination_options)
         resolved_src = to_dataset_path(src, loader_options.get("storage_options"))
         if is_within(resolved_src, resolved_dest):
             src_display = resolved_src if is_remote_path(resolved_src) else resolved_src.resolve()
