@@ -152,6 +152,106 @@ scope. Hugging Face Video Classification returns its own
 surface, and [Writer architecture](#writer-architecture--writerspy) for the
 writer contract.
 
+## Building blocks — load, validate, decode, write, convert
+
+datamaite is built from five steps. Each one can be used on its own, and each
+has one entry point, one registry or factory, and a fixed set of modules it
+may import. New pieces (formats, validators, decoders, and later transforms
+and adapters) plug into a step without changing the others. This section is
+the agreed boundary; the rules marked *enforced* are checked by
+`tests/test_architecture.py`.
+
+| Step | Entry point | Takes | Returns | Extension point |
+| --- | --- | --- | --- | --- |
+| Load | `load()`, `load_mot/od/ic/vc()` | dataset root, format, options | task dataset (`BoxTrackDataset`, `ObjectDetectionDataset`, …) holding references to media, not pixels | `Loader` + `register_loader`, keyed by `(Task, DatasetFormat, variant)` |
+| Validate | `validate()`, `validate_annotation()`, `validate_batches()` | dataset root (or one annotation/video), format, options | `ValidationResult` (findings, counts, label histogram) | `Validator` + `register_validator`, keyed by `DatasetFormat` |
+| Decode | `get_image_decoder()`, `get_video_decoder()` | media reference (path or bytes, storage options) | pixels, or video properties and frames | the two factory functions; no user registry yet |
+| Write | `write()`, `check_destination()` | task dataset, destination, mode, options | files written | `Writer` + `register_writer`, keyed by `(Task, DatasetFormat, variant)` |
+| Convert | `convert()` | source, destination, input and output formats | files written | none: built from the other steps |
+
+### What each step may and may not call
+
+```mermaid
+flowchart LR
+    CONV["<b>Convert</b><br/>conversion.py"]
+    LOAD["<b>Load</b><br/>loaders.py<br/>_formats/*/loader.py"]
+    WRITE["<b>Write</b><br/>writers.py<br/>_formats/*/writer.py"]
+    VAL["<b>Validate</b><br/>validation.py<br/>_formats/*/validator.py"]
+    SHARED["format internals shared by<br/>loader and validator<br/>(discovery, parsing)"]
+    DEC["<b>Decode</b><br/>_decoders/"]
+    IO["_io.py · _upath.py<br/>bytes, paths, storage"]
+    MODEL["model.py · records.py<br/>task datasets"]
+
+    CONV -->|public API only| LOAD
+    CONV -->|public API only| WRITE
+    LOAD --> SHARED
+    VAL --> SHARED
+    LOAD --> DEC
+    VAL --> DEC
+    WRITE --> DEC
+    LOAD --> MODEL
+    WRITE --> MODEL
+    DEC --> IO
+    LOAD --> IO
+    WRITE --> IO
+    VAL --> IO
+```
+
+Arrows mean "may import". Anything not drawn is not allowed; in particular:
+
+- **Load** returns data and never judges it. Loaders skip what they cannot
+  parse and log a warning. They never import validation code (a format's
+  `validator.py`, its check modules, or `validation.py`). Code that a loader
+  and a validator both need, such as discovery or parsing an annotation file,
+  lives in a neutral module in the format's package that both import.
+  *Enforced for HMIE.*
+- **Validate** answers *why* data is bad, as findings. A validator may use its
+  format's shared discovery and parsing modules and the decoders. It never
+  writes, and it never depends on a loader's output shape.
+- **Decode** is the only place that imports a decoding library (`cv2`, `av`,
+  `tifffile`, `PIL`). Every other step asks `get_image_decoder()` or
+  `get_video_decoder()` for pixels or video properties, so a new backend
+  changes one module. *Enforced.*
+- **Write** consumes one task dataset, never a loader or a raw format. The
+  destination policy (`mode`) lives in `write()`; `check_destination()` is its
+  non-destructive form for callers that want to fail before slow work.
+- **Convert** is `check_destination()` → `load()` → `write()`, using only
+  their public arguments. It adds only what is specific to conversion, such
+  as refusing a `mode="replace"` destination that contains the source.
+  *Enforced: no private loader or writer imports.*
+- The task datasets (`model.py`, `object_detection.py`,
+  `image_classification.py`, `records.py`) depend on no step except Decode,
+  which their MAITE views use lazily to produce pixels.
+
+### Where future pieces plug in
+
+These are named here so later work has an agreed place to go. None of them is
+implemented by this restructure.
+
+- **Transforms** (#53, roadmap 0.8). A transform takes a task dataset and
+  returns a new dataset of the same task: filter, split, merge, relabel. It
+  sits between load and write, works in memory, records what it did for
+  provenance, and imports neither loaders nor writers. `convert()` will then
+  accept transforms and become `check_destination()` → `load()` →
+  transforms → `write()`.
+- **Adapters** (roadmap 0.9). An adapter presents a loaded dataset to another
+  library (PyTorch, FiftyOne, Hugging Face `datasets`), or builds a task
+  dataset from one, without writing files. Adapters may use the decoders;
+  they never call writers.
+- **Decoders** (roadmap 0.10, "bring your own"). Today
+  `get_image_decoder()` and `get_video_decoder()` return the built-in
+  OpenCV, PyAV and tifffile decoders. A user registry, for example for
+  rasterio/GDAL or SAR formats, goes behind those two functions, so no caller
+  changes. The per-dataset override `with_mot_options(decoder=...)` stays.
+- **Validators** (#94, roadmap 0.8). Today a validator is registered per
+  format and checks files on disk. Checks that run on any *loaded* dataset
+  (boxes inside images, unique ids, named classes) will be a separate hook
+  that takes a task dataset, so they work for every format and evaluation
+  tools can run them before a run.
+- **Loaders and writers** already plug in through their registries; see
+  [Adding a new loader](#adding-a-new-loader) and
+  [Adding a new writer](#adding-a-new-writer).
+
 ## Project layout
 
 ```text

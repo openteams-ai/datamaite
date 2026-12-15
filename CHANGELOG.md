@@ -40,6 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads `objects.bbox` as x_min, y_min, x_max, y_max (#134). The default,
   `"xywh"`, is unchanged, other values raise `ValueError`, and boxes that
   extend past an image size given in the metadata are logged.
+- A "Building blocks" section in the architecture reference (#167): what
+  load, validate, decode, write and convert each take and return, what each
+  may import, and where transforms, adapters, decoders and validators plug in.
 
 ### Changed
 
