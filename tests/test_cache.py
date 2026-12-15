@@ -241,7 +241,7 @@ class TestValidationCache:
         ``worker_crash`` entry.
         """
         from datamaite._formats.hmie import SnippetPair
-        from datamaite.validation import _FindingAccumulator, _validate_pairs_cached
+        from datamaite._formats.hmie.validator import _FindingAccumulator, _validate_pairs_cached
 
         # Build a real pair so fingerprinting succeeds
         ann = tmp_path / "ann.json"
@@ -253,7 +253,7 @@ class TestValidationCache:
 
         # Monkey-patch the upstream worker helper to return a worker_crash
         # finding, so we test the cache-store skip path end-to-end.
-        from datamaite import validation as validation_module
+        from datamaite._formats.hmie import validator as hmie_validator_module
 
         def _fake_validate_and_yield(pairs, *, check_video, workers):  # type: ignore[no-untyped-def]
             for p in pairs:
@@ -265,8 +265,8 @@ class TestValidationCache:
                 )
                 yield p, [crash], Counter()
 
-        original = validation_module._validate_and_yield
-        validation_module._validate_and_yield = _fake_validate_and_yield  # type: ignore[assignment]
+        original = hmie_validator_module._validate_and_yield
+        hmie_validator_module._validate_and_yield = _fake_validate_and_yield  # type: ignore[assignment]
         try:
             accumulator = _FindingAccumulator(None)
             aggregate_labels: Counter[str] = Counter()
@@ -279,7 +279,7 @@ class TestValidationCache:
                 workers=1,
             )
         finally:
-            validation_module._validate_and_yield = original  # type: ignore[assignment]
+            hmie_validator_module._validate_and_yield = original  # type: ignore[assignment]
 
         # The crash finding was surfaced to the caller ...
         assert any(f.check == "worker_crash" for f in accumulator.findings)

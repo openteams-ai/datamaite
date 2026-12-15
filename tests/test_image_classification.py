@@ -103,7 +103,7 @@ class TestImageClassificationDataset:
         assert after_item[0, 0, 0] == 0
 
     def test_crop_samples_share_one_base_image_decode(self, monkeypatch) -> None:  # type: ignore[no-untyped-def]
-        from datamaite.maite import _image
+        from datamaite._decoders import get_image_decoder
 
         calls = 0
 
@@ -112,7 +112,7 @@ class TestImageClassificationDataset:
             calls += 1
             return np.zeros((10, 10, 3), dtype=np.uint8)
 
-        monkeypatch.setattr(_image, "decode_image_path", fake_decode)
+        monkeypatch.setattr(get_image_decoder(), "decode_path", fake_decode)
         samples = tuple(
             ImageClassificationSample(
                 image_id=index,

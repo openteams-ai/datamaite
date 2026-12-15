@@ -22,7 +22,7 @@ from typing import Any, Literal, cast, overload
 import numpy as np
 from typing_extensions import TypedDict
 
-from datamaite._io import decode_image_path
+from datamaite._decoders import get_image_decoder
 from datamaite._upath import is_remote_path, to_dataset_path
 from datamaite.maite._common import (
     EMPTY_BOXES,
@@ -184,7 +184,7 @@ class _ImageSequenceStream:
             path = self._seq.frame_path(source_index)
             if path is None:
                 continue
-            bgr = decode_image_path(path, self._storage_options)
+            bgr = get_image_decoder().decode_path(path, self._storage_options)
             if bgr is None:
                 logger.warning("Could not decode MOT frame image: %s", path)
                 continue

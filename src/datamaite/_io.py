@@ -2,29 +2,23 @@
 
 Formats describe layouts; this module handles resource copying, probing, and
 filesystem operations that native libraries cannot perform portably themselves.
+Decoding pixels is :mod:`datamaite._decoders`' job.
 """
 
 from __future__ import annotations
 
 import contextlib
 import contextvars
-import io
 import shutil
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
-import numpy as np
-
-from datamaite._image_header import parse_image_header, read_image_header
+from datamaite._image_header import read_image_header
 from datamaite._upath import is_remote_path, local_open_target, storage_options_for, to_dataset_path
 
 _COPY_BUFFER_SIZE = 1024 * 1024
-# Private: bounds a whole-object encoded-image download. The safetensors reader
-# bounds a tensor span and its H*W*3 output, which is a different budget with a
-# coincidentally equal value -- see _safetensors.MAX_ENCODED_IMAGE_BYTES.
-_MAX_REMOTE_ENCODED_IMAGE_BYTES = 256 * 1024 * 1024
 #: Public: :mod:`datamaite._safetensors` imports this as its pre-read early-out.
 MAX_DECODED_IMAGE_PIXELS = 200_000_000
 _SOURCE_STORAGE_OPTIONS: contextvars.ContextVar[Mapping[str, Any] | None] = contextvars.ContextVar(
@@ -293,108 +287,6 @@ def read_resource_prefix(path: str | Path, size: int, storage_options: Mapping[s
     return read_resource_range(path, 0, size, storage_options)
 
 
-def write_cv_image(path: Path, frame: np.ndarray, extension: str) -> None:
-    """Write an OpenCV image locally or as encoded bytes remotely."""
-    import cv2  # type: ignore[import-untyped]
-
-    ensure_directory(path.parent)
-    if not is_remote_path(path):
-        if not cv2.imwrite(local_open_target(path), frame):
-            raise OSError(f"OpenCV failed to write image: {path}")
-        return
-    ok, encoded = cv2.imencode(extension, frame)
-    if not ok:
-        raise OSError(f"OpenCV failed to encode image: {path}")
-    path.write_bytes(encoded.tobytes())
-
-
-def probe_video(path: str | Path) -> dict[str, Any]:
-    """Collect portable video properties with local OpenCV and remote PyAV."""
-    resolved = to_dataset_path(path)
-    if not is_remote_path(resolved):
-        import cv2  # type: ignore[import-untyped]
-
-        cap = cv2.VideoCapture(local_open_target(resolved))
-        try:
-            if not cap.isOpened():
-                return {"opened": False}
-            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
-            frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-            fourcc_raw = int(cap.get(cv2.CAP_PROP_FOURCC) or 0)
-            fourcc = "".join(chr((fourcc_raw >> (8 * index)) & 0xFF) for index in range(4)).strip("\x00 ")
-            ok, frame = cap.read()
-            return {
-                "opened": True,
-                # OpenCV exposes a container fourcc, not an FFmpeg codec name.
-                "codec_name": None,
-                "codec_fourcc": fourcc.lower() or None,
-                "fps": fps,
-                "frame_count": frame_count,
-                "width": width,
-                "height": height,
-                "first_frame_decodable": bool(ok and frame is not None),
-            }
-        finally:
-            cap.release()
-    import av  # type: ignore[import-untyped]
-
-    with open_video_source(resolved) as source, av.open(source) as container:
-        stream = container.streams.video[0]
-        codec_name = (stream.codec_context.name or "").lower()
-        codec_fourcc = _codec_tag_to_string(stream.codec_context.codec_tag)
-        fps = float(stream.average_rate or stream.base_rate or 0)
-        frame_count = int(stream.frames or 0)
-        if frame_count <= 0 and container.duration and fps > 0:
-            frame_count = max(1, round(float(container.duration / av.time_base) * fps))
-        return {
-            "opened": True,
-            "codec_name": codec_name or None,
-            "codec_fourcc": codec_fourcc,
-            "fps": fps,
-            "frame_count": frame_count,
-            "width": int(stream.codec_context.width or 0),
-            "height": int(stream.codec_context.height or 0),
-            "first_frame_decodable": next(container.decode(video=0), None) is not None,
-        }
-
-
-def _codec_tag_to_string(value: object) -> str | None:
-    """Normalize a PyAV codec tag without confusing it with a codec name."""
-    if isinstance(value, str):
-        return value.strip("\x00 ").lower() or None
-    if isinstance(value, int) and value > 0:
-        token = "".join(chr((value >> (8 * index)) & 0xFF) for index in range(4))
-        return token.strip("\x00 ").lower() or None
-    return None
-
-
-def iter_video_frames(path: str | Path) -> Iterator[np.ndarray]:
-    """Yield BGR frames using OpenCV locally and PyAV for remote streams."""
-    resolved = source_path(path)
-    if not is_remote_path(resolved):
-        import cv2  # type: ignore[import-untyped]
-
-        cap = cv2.VideoCapture(local_open_target(resolved))
-        if not cap.isOpened():
-            return
-        try:
-            while True:
-                ok, frame = cap.read()
-                if not ok:
-                    break
-                yield frame
-        finally:
-            cap.release()
-        return
-    import av  # type: ignore[import-untyped]
-
-    with open_video_source(resolved) as source, av.open(source) as container:
-        for frame in container.decode(video=0):
-            yield frame.to_ndarray(format="bgr24")
-
-
 def probe_image_dimensions(
     source: bytes | str | Path, storage_options: Mapping[str, Any] | None = None
 ) -> tuple[int, int] | None:
@@ -436,96 +328,6 @@ def sample_image_dimensions(sample: Any) -> tuple[int, int] | None:
         return probe_image_dimensions(source, _SOURCE_STORAGE_OPTIONS.get() or {})
     except (OSError, ValueError):
         return None
-
-
-def _imread_flags(cv2: Any, *, color: bool, gray: bool) -> int:
-    """OpenCV read flags: ``gray`` wins over ``color``; neither is ``IMREAD_UNCHANGED``."""
-    if gray:
-        return cv2.IMREAD_GRAYSCALE
-    return cv2.IMREAD_COLOR if color else cv2.IMREAD_UNCHANGED
-
-
-def decode_image_bytes(payload: bytes, *, color: bool = False, gray: bool = False) -> np.ndarray | None:
-    """Decode bounded encoded bytes after rejecting oversized declared pixels.
-
-    ``gray`` decodes one luma channel, ``color`` forces 3-channel BGR, and
-    neither keeps the stored layout (channel count and bit depth).
-    """
-    import cv2  # type: ignore[import-untyped]
-
-    header = parse_image_header(io.BytesIO(payload))
-    dimensions = (header.width, header.height) if header is not None else None
-    recognized = payload.startswith(
-        (b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"BM", b"\xff\xd8", b"II", b"MM", b"RIFF")
-    )
-    if recognized and dimensions is None:
-        return None
-    if dimensions is not None and dimensions[0] * dimensions[1] > MAX_DECODED_IMAGE_PIXELS:
-        return None
-    encoded = np.frombuffer(payload, dtype=np.uint8)
-    flags = _imread_flags(cv2, color=color, gray=gray)
-    try:
-        decoded = cv2.imdecode(encoded, flags) if encoded.size else None
-    except cv2.error:
-        return None
-    if decoded is not None and decoded.shape[0] * decoded.shape[1] > MAX_DECODED_IMAGE_PIXELS:
-        return None
-    return decoded
-
-
-def decode_image_path(
-    path: str | Path,
-    storage_options: Mapping[str, Any] | None = None,
-    *,
-    color: bool = False,
-    gray: bool = False,
-) -> np.ndarray | None:
-    """Decode an image as OpenCV BGR, retaining the native local fast path.
-
-    ``color`` and ``gray`` select the layout as in :func:`decode_image_bytes`.
-    """
-    import cv2  # type: ignore[import-untyped]
-
-    resolved = to_dataset_path(path, storage_options)
-    flags = _imread_flags(cv2, color=color, gray=gray)
-    if not is_remote_path(resolved):
-        return cv2.imread(local_open_target(resolved), flags)
-    try:
-        size = resource_size(resolved)
-        if size is not None and size > _MAX_REMOTE_ENCODED_IMAGE_BYTES:
-            return None
-        with resolved.open("rb") as stream:
-            payload = stream.read(_MAX_REMOTE_ENCODED_IMAGE_BYTES + 1)
-        if len(payload) > _MAX_REMOTE_ENCODED_IMAGE_BYTES:
-            return None
-        return decode_image_bytes(payload, color=color, gray=gray)
-    except (OSError, cv2.error):
-        return None
-
-
-def open_av_container(
-    av_module: Any,
-    path: str | Path,
-    storage_options: Mapping[str, Any] | None = None,
-    *,
-    block_size: int | None = None,
-) -> tuple[Any, Any]:
-    """Open a PyAV container and return it with the owned input source."""
-    resolved = to_dataset_path(path, storage_options)
-    source: Any
-    if is_remote_path(resolved):
-        open_options: dict[str, Any] = {}
-        if block_size is not None:
-            open_options["block_size"] = block_size
-        source = resolved.open("rb", **open_options)
-    else:
-        source = local_open_target(resolved)
-    try:
-        return av_module.open(source), source
-    except Exception:
-        if hasattr(source, "close"):
-            source.close()
-        raise
 
 
 @contextlib.contextmanager

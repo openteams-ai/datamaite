@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import io
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from pathlib import PurePath
-from typing import IO, Any
+from typing import Any
 
 import numpy as np
 
+from datamaite._decoders import get_image_decoder
 from datamaite._image_header import read_image_header, to_display_frame
-from datamaite._io import MAX_DECODED_IMAGE_PIXELS, decode_image_bytes, decode_image_path
-from datamaite._safetensors import MAX_ENCODED_IMAGE_BYTES, _to_uint8, load_image_hwc
-from datamaite._upath import sanitized_uri, to_dataset_path
+from datamaite._safetensors import _to_uint8, load_image_hwc
+from datamaite._upath import sanitized_uri
 from datamaite.records import ImageRecord
 
 # Channel layouts the MAITE IC/OD view can emit (#84). MAITE fixes only the
@@ -66,9 +64,9 @@ def decode_image(
     the image bounds. A region that is empty after clamping (fully outside the
     image, or sub-pixel) raises ``ValueError``.
 
-    Encoded images decode through OpenCV, which is imported lazily so
-    importing/loading datasets does not require the optional task extras; only
-    MAITE-style indexing does. SafeTensors sources (flat-images loader) decode
+    Encoded images decode through :func:`datamaite._decoders.get_image_decoder`
+    (OpenCV), imported lazily so importing/loading datasets does not require
+    the optional task extras; only MAITE-style indexing does. SafeTensors sources (flat-images loader) decode
     with numpy alone via :mod:`datamaite._safetensors`, so the OpenCV check is
     branched behind the source kind rather than run unconditionally.
     """
@@ -130,7 +128,8 @@ def _decode_encoded(
     color_mode: str,
 ) -> np.ndarray:
     """Decode an encoded (JPEG/PNG/TIFF/...) sample to an ``(H, W, C)`` array in ``color_mode``."""
-    _require_cv2(task_name, extra)
+    decoder = get_image_decoder()
+    decoder.require(task_name, extra)
     if color_mode == "native" and _is_tiff(sample):
         multiband = _decode_multiband_tiff(sample, storage_options=storage_options, base_cache=base_cache)
         if multiband is not None:
@@ -141,7 +140,7 @@ def _decode_encoded(
     flags = {"color": color_mode == "rgb", "gray": color_mode == "gray"}
     if sample.image_bytes is not None:
         decoded = _in_display_frame(
-            decode_image_bytes(sample.image_bytes, **flags), sample.image_bytes, storage_options, color_mode
+            decoder.decode_bytes(sample.image_bytes, **flags), sample.image_bytes, storage_options, color_mode
         )
     elif sample.path_or_uri is not None:
         # Keyed by mode too: the cache holds the decode, which differs per mode.
@@ -150,7 +149,7 @@ def _decode_encoded(
             decoded = base_cache[cache_key]
         else:
             decoded = _in_display_frame(
-                decode_image_path(sample.path_or_uri, storage_options, **flags),
+                decoder.decode_path(sample.path_or_uri, storage_options, **flags),
                 sample.path_or_uri,
                 storage_options,
                 color_mode,
@@ -191,16 +190,6 @@ def _in_display_frame(
     return oriented[:, :, 0] if decoded.ndim == 2 else oriented
 
 
-def _require_cv2(task_name: str, extra: str) -> None:
-    try:
-        __import__("cv2")
-    except ImportError as exc:
-        raise ImportError(
-            f"Indexing a {task_name} dataset as a MAITE dataset decodes images and needs OpenCV. "
-            f"Install it with: pip install datamaite[{extra}]"
-        ) from exc
-
-
 def _native_to_rgb_order(decoded: np.ndarray) -> np.ndarray:
     """An IMREAD_UNCHANGED array as ``(H, W, C)`` in RGB(A) channel order, stored dtype kept."""
     hwc = decoded[:, :, None] if decoded.ndim == 2 else decoded
@@ -233,10 +222,6 @@ def _decode_error(sample: ImageRecord, color_mode: str) -> OSError:
 # unlike the raw OpenCV decode cached under ``(path, "native")``.
 _TIFFFILE_CACHE_TAG = "native-tifffile"
 
-# Single-band TIFF dtypes OpenCV decodes as stored. It rejects uint32, 64-bit
-# integers, and float16, and widens 1-bit samples to uint8 {0, 255}.
-_OPENCV_SINGLE_BAND_DTYPES = frozenset({"int8", "uint8", "int16", "uint16", "int32", "float32", "float64"})
-
 
 def _decode_multiband_tiff(
     sample: ImageRecord,
@@ -244,18 +229,11 @@ def _decode_multiband_tiff(
     storage_options: Mapping[str, Any] | None,
     base_cache: dict[tuple[str, str], np.ndarray] | None,
 ) -> np.ndarray | None:
-    """Decode a TIFF that OpenCV cannot read as stored with ``tifffile``.
+    """Decode a TIFF the default OpenCV path cannot read as stored, in its stored bands.
 
-    OpenCV is used only where it reads the stored values exactly (see
-    :func:`_opencv_reads_as_stored`), so LZW/JPEG and palette TIFFs still decode
-    without ``imagecodecs``. Elsewhere it rejects or silently alters the data:
-    it keeps only the first band of 2-band, non-RGB, and band-separate
-    (planar) rasters, premultiplies unassociated alpha, widens 1-bit samples,
-    and rejects multi-band float, uint32, 64-bit, and float16 samples. So
-    multispectral (e.g. 13-band Sentinel-2), SAR (e.g. 2-band float32
-    Sentinel-1), RGBA, and unusual dtypes decode with ``tifffile``. Returns
-    ``(H, W, bands)`` in the stored dtype, or ``None`` when OpenCV should
-    decode the file.
+    See :meth:`datamaite._decoders.image.OpenCVImageDecoder.decode_tiff_bands`.
+    Returns ``(H, W, bands)`` in the stored dtype, or ``None`` when OpenCV
+    should decode the file.
     """
     # Like the OpenCV path, byte-backed samples bypass the cache: their bytes,
     # not the path they share with other samples, are the pixel source.
@@ -265,91 +243,17 @@ def _decode_multiband_tiff(
             return base_cache[(path, _TIFFFILE_CACHE_TAG)]
         if (path, "native") in base_cache:
             return None
-    try:
-        import tifffile
-    except ImportError as exc:
-        raise ImportError(
-            "Decoding TIFFs with color_mode='native' needs tifffile. "
-            "Install it with: pip install datamaite[od] (or datamaite[ic])"
-        ) from exc
-
+    source = sample.image_bytes if sample.image_bytes is not None else sample.path_or_uri
+    if source is None:
+        raise ValueError(f"image sample {sample.image_id!r} has neither path_or_uri nor image_bytes")
     location = sanitized_uri(sample.path_or_uri) if sample.path_or_uri is not None else "embedded bytes"
     try:
-        with _open_encoded(sample, storage_options) as stream, tifffile.TiffFile(stream) as tif:
-            # Route on the whole series: OpenCV reads only the first page, so a
-            # multi-page channel stack must not reach it.
-            series = tif.series[0]
-            if series.axes in ("YX", "YXS") and _opencv_reads_as_stored(tif.pages[0], tifffile):
-                return None
-            hwc = _tiff_series_to_hwc(series)
-    except (OSError, ValueError, IndexError, tifffile.TiffFileError) as exc:
+        hwc = get_image_decoder().decode_tiff_bands(source, storage_options)
+    except (OSError, ValueError, IndexError) as exc:
         raise OSError(f"could not decode image for sample {sample.image_id!r} ({location}): {exc}") from exc
+    if hwc is None:
+        return None
     if base_cache is not None and path is not None:
         base_cache.clear()
         base_cache[(path, _TIFFFILE_CACHE_TAG)] = hwc
     return hwc
-
-
-def _opencv_reads_as_stored(page: Any, tifffile: Any) -> bool:
-    """True when OpenCV decodes this TIFF page exactly as stored (checked on OpenCV 4.13).
-
-    That is palette images (expanded to their colors), single-band images in
-    :data:`_OPENCV_SINGLE_BAND_DTYPES`, and interleaved 8/16-bit RGB or YCbCr.
-    """
-    if page.photometric == tifffile.PHOTOMETRIC.PALETTE:
-        return True
-    if page.dtype is None:  # tifffile cannot decode it either; let OpenCV try
-        return True
-    dtype = np.dtype(page.dtype)
-    if page.bitspersample != dtype.itemsize * 8:  # 1-bit, 12-bit, ...
-        return False
-    if page.samplesperpixel == 1:
-        return dtype.name in _OPENCV_SINGLE_BAND_DTYPES
-    return (
-        page.samplesperpixel == 3
-        and page.photometric in (tifffile.PHOTOMETRIC.RGB, tifffile.PHOTOMETRIC.YCBCR)
-        and page.planarconfig == tifffile.PLANARCONFIG.CONTIG
-        and dtype.name in ("uint8", "uint16")
-    )
-
-
-@contextmanager
-def _open_encoded(sample: ImageRecord, storage_options: Mapping[str, Any] | None) -> Iterator[IO[bytes]]:
-    """A seekable binary stream over the sample's encoded bytes, local or remote."""
-    if sample.image_bytes is not None:
-        yield io.BytesIO(sample.image_bytes)
-    elif sample.path_or_uri is not None:
-        with to_dataset_path(sample.path_or_uri, storage_options).open("rb") as stream:
-            yield stream
-    else:
-        raise ValueError(f"image sample {sample.image_id!r} has neither path_or_uri nor image_bytes")
-
-
-def _tiff_series_to_hwc(series: Any) -> np.ndarray:
-    """A TIFF image series as ``(H, W, bands)``; ``ValueError`` if unsupported.
-
-    Single-band (``YX``), band-last (``YXS``), and band-first (``SYX``, or
-    ``CYX`` for a multi-page channel stack such as OME-TIFF) layouts are
-    supported. Other page stacks (``IYX``, ``QYX``, ``ZYX``, ``TYX``, ...) are
-    rejected rather than read as bands: their pages may be time steps, depth
-    slices, or separate images. The decoded size is checked before reading pixels, against the
-    same byte cap as SafeTensors tensors, so a small compressed file cannot
-    expand into an unbounded array.
-    """
-    layouts = {"YX": None, "YXS": None, "YXC": None, "SYX": (1, 2, 0), "CYX": (1, 2, 0)}
-    axes = series.axes
-    if axes not in layouts:
-        raise ValueError(
-            f"unsupported TIFF layout {axes!r}: native mode reads single images (YX, YXS) and channel "
-            "stacks (SYX, CYX); label a multi-page channel stack's page axis as channels (C)"
-        )
-    shape = tuple(int(n) for n in series.shape)
-    if shape[axes.index("Y")] * shape[axes.index("X")] > MAX_DECODED_IMAGE_PIXELS:
-        raise ValueError("image exceeds the decoded-pixel cap")
-    if int(np.prod(shape)) * np.dtype(series.dtype).itemsize > MAX_ENCODED_IMAGE_BYTES:
-        raise ValueError(f"decoded raster {shape} {series.dtype} exceeds the {MAX_ENCODED_IMAGE_BYTES} byte cap")
-    array = series.asarray()
-    if axes == "YX":
-        return array[:, :, None]
-    order = layouts[axes]
-    return array if order is None else np.transpose(array, order)

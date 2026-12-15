@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from datamaite.validation import available_validation_formats
+
     parser = argparse.ArgumentParser(
         prog="datamaite",
         description="Dataset validation, loading, and conversion.",
@@ -36,7 +38,7 @@ def main(argv: list[str] | None = None) -> int:
     val_parser.add_argument(
         "--format",
         default=DatasetFormat.HMIE.value,
-        choices=[DatasetFormat.HMIE.value],
+        choices=[f.value for f in available_validation_formats()],
         help="Dataset format to validate (default: hmie).",
     )
     val_parser.add_argument("--skip-video-check", action="store_true", help="Skip FMV integrity checks.")
@@ -148,16 +150,20 @@ def _is_interactive() -> bool:
     return hasattr(sys.stderr, "isatty") and sys.stderr.isatty()
 
 
-def _find_batch_dirs(root: Path) -> list[Path]:
+def _find_batch_dirs(root: Path, dataset_format: DatasetFormat | str = DatasetFormat.HMIE) -> list[Path]:
     """Find batch directories under ``root``.
 
-    Thin adapter over ``discovery.find_batch_roots`` so CLI call sites
-    keep a stable name while the snippet-detection rule lives in the
-    discovery module (the single source of truth).
+    Thin adapter over the format validator's ``find_batches`` so CLI call
+    sites keep a stable name while the batch-detection rule lives with the
+    format (for HMIE, ``discovery.find_batch_roots``). A validator without
+    batches validates ``root`` as one dataset.
     """
-    from datamaite._formats.hmie.discovery import find_batch_roots
+    from datamaite.validation import get_validator
 
-    return find_batch_roots(root)
+    try:
+        return get_validator(dataset_format).find_batches(root)
+    except NotImplementedError:
+        return [root]
 
 
 def _rpad(text: str, width: int) -> str:
@@ -318,7 +324,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     """Run the validate subcommand."""
     root = args.path
     _resolve_output_path(args, root)
-    batch_dirs = _find_batch_dirs(root)
+    batch_dirs = _find_batch_dirs(root, args.format)
     cache = _init_cache(args)
     restore_sigint = _install_sigint_flush(cache)
 

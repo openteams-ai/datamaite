@@ -6,16 +6,17 @@ A reviewer's map of the codebase. Read this with the code open.
 
 One validation pipeline: **walk a dataset root on disk → pair each annotation
 JSON with its video → run checks on each pair → aggregate findings into a
-`ValidationResult` → render a report**. The only validation format currently
-implemented is HMIE (Scale Video Playback JSON + snippet folder layout). On
+`ValidationResult` → render a report**. `validate()` dispatches through a
+validator registry keyed by format; the only registered validator is HMIE
+(Scale Video Playback JSON + snippet folder layout). On
 the loading side, flat-folder MP4 video, flat-folder still images
 (.jpg/.png/.tif/.safetensors), Hugging Face Video Classification,
 Hugging Face Vision (still-image classification + object detection),
 MOTChallenge, TAO, VisDrone Video, COCO object detection, YOLO image
 classification, and YOLO object detection are also implemented loaders.
-Validation remains HMIE-only even
-when a non-HMIE format has a loader/writer; adding validation for another format
-is a separate feature.
+HMIE is still the only format with a validator, even when a non-HMIE format
+has a loader/writer; adding a validator for another format is a separate
+feature.
 
 ## The bridge — loaders × consumers
 
@@ -137,7 +138,7 @@ classification is reached through `load_ic(dataset_format="yolo")` and Hugging
 Face ImageFolder classification through
 `load_ic(dataset_format="huggingface_vision")`; Hugging Face
 Video Classification is reached through `load_vc(dataset_format=…)`. The HMIE
-validation pipeline is the only validator. HMIE, Hugging Face Video
+validator is the only one registered. HMIE, Hugging Face Video
 Classification, Hugging Face Vision (IC + OD), MOTChallenge, TAO, VisDrone
 Video, VisDrone still images (OD + IC), COCO OD, YOLO OD, and YOLO IC
 writers are implemented. The Hugging Face Vision loaders and writers cover the
@@ -270,14 +271,18 @@ src/datamaite/
     taxonomy.py              Source-preserving category table: Taxonomy, CategoryEntry
     loaders.py               Task/format/variant Loader registry + load() dispatch
     writers.py               Task/format/variant Writer registry + write() dispatch
-    validation.py            HMIE-only orchestration: discovery -> checks -> aggregation
+    validation.py            Validator registry + validate() / validate_annotation() / validate_batches() dispatch
     conversion.py            convert(): end-to-end load + write (on-disk -> on-disk)
+    _decoders/               The only modules that import decoding libraries (cv2, av, tifffile; lazily)
+        __init__.py              get_image_decoder() / get_video_decoder()
+        image.py                 ImageDecoder protocol + OpenCV/tifffile default, frame encoding
+        video.py                 Decoder (MAITE) + VideoDecoder protocols, PyAV/OpenCV default, HMIE probe handle
     maite/                   Lazy MAITE surfaces (core targets; task extras decode pixels)
         __init__.py              package doc; the model is MAITE directly (no adapter)
         _mot.py                  build_mot_item: the MOT view computed from the model
-        _decode.py               Decoder protocol + PyAV backend (lazy)
+        _decode.py               Decoder protocol + default decoder (re-exported from _decoders)
         _common.py               numpy-array + datum-metadata helpers
-        _image.py                shared lazy image decoder for IC/OD
+        _image.py                record-level image decode for IC/OD (colour mode, EXIF, cache)
         _od.py                   MAITE object-detection item builder
         _ic.py                   MAITE image-classification item builder
     _formats/
@@ -294,9 +299,11 @@ src/datamaite/
             discovery.py             Filesystem walk (snippet-centric, seq_mp4 / seq_ts)
             schema.py                Pydantic models for Scale Video Playback JSON
             categories.py            Severity / category taxonomy for findings
+            annotation_io.py         Read + parse Scale JSON (shared by loader and validator)
             annotation_checks.py     Scale schema + semantic checks on JSONs
-            video_checks.py          FMV open / decode / corruption checks
+            video_checks.py          FMV open / decode / corruption checks (via the video decoder)
             consistency_checks.py    Annotation <-> video cross-references
+            validator.py             HmieValidator: discovery -> per-pair checks -> aggregation
             writer.py                HmieWriter: reference writer (BoxTrackDataset -> on-disk HMIE)
         huggingface_video_classification/
             __init__.py              Hugging Face Video Classification exports
@@ -371,12 +378,15 @@ layer depends only on layers below it.
 1. `_types.py` — the vocabulary (`Finding`, `Severity`, `ValidationResult`, `DatasetFormat`)
 2. `_formats/hmie/schema.py` — Pydantic models for the Scale annotation JSON
 3. `_formats/hmie/discovery.py` — filesystem walk that produces `SnippetPair`s
-4. `_formats/hmie/annotation_checks.py` — per-annotation checks (schema + semantic)
-5. `_formats/hmie/video_checks.py` — per-video integrity probe (cv2)
+4. `_formats/hmie/annotation_io.py` — read + parse the annotation JSON;
+   `_formats/hmie/annotation_checks.py` — per-annotation checks (schema + semantic)
+5. `_formats/hmie/video_checks.py` — per-video integrity probe (via `_decoders`)
 6. `_formats/hmie/consistency_checks.py` — cross-checks between annotation and video
 7. `_formats/hmie/categories.py` — maps check names to the 4 requirement categories
 8. `_cache.py` — SQLite-backed memo of per-pair results keyed by file fingerprint
-9. `validation.py` — orchestration: discovery + fan-out to workers + aggregation
+9. `validation.py` — validator registry; `validate()` looks up the format's validator.
+   `_formats/hmie/validator.py` — HMIE orchestration: discovery + fan-out to
+   workers + aggregation
 10. `_report.py` — text / JSON / JSONL / HTML rendering of a `ValidationResult`
 11. `_cli.py` — argparse wrapper around `validate()` and the renderers
 
@@ -389,9 +399,9 @@ flowchart TD
     VAL["<b>validation.py</b><br/>validate() — public entrypoint"]
     DISC["<b>_formats/hmie/discovery.py</b><br/>filesystem walk, pair files"]
     DR[/"DiscoveryResult<br/>pairs, orphans, errors"/]
-    PAIR["<b>_validate_pair</b><br/>fanned across worker processes"]
+    PAIR["<b>hmie/validator.py: _validate_pair</b><br/>fanned across worker processes"]
     ANN["annotation_checks.py<br/>schema + semantic"]
-    VID["video_checks.py<br/>cv2 probe, frame decode"]
+    VID["video_checks.py<br/>video probe, frame decode"]
     CONS["consistency_checks.py<br/>fps / afr / dims"]
     CACHE[("<b>_cache.py</b><br/>SQLite memo<br/>by file fingerprint")]
     RES[/"ValidationResult<br/>findings, counts,<br/>label_histogram"/]
@@ -435,7 +445,7 @@ flowchart TD
     VAL["<b>validation.py</b><br/>validate()"]
     DISC["<b>_formats/hmie/discovery.py</b>"]
     DR[/"DiscoveryResult"/]
-    PAIR["<b>_validate_pair</b><br/>fanned across worker processes"]
+    PAIR["<b>hmie/validator.py: _validate_pair</b><br/>fanned across worker processes"]
     ANN["annotation_checks.py"]
     VID["video_checks.py"]
     CONS["consistency_checks.py"]
@@ -565,7 +575,8 @@ Key invariants worth remembering while reading `discovery.py`:
 
 ## Inside one pair's validation
 
-The top-level diagrams hide the guards inside `_validate_pair`. This
+The top-level diagrams hide the guards inside `_validate_pair`
+(`_formats/hmie/validator.py`). This
 sequence shows what actually happens for a single `(annotation, video)`
 pair — note the early exits and the fact that the parsed annotation
 is *reused* (not re-parsed) by the consistency check.
@@ -687,9 +698,11 @@ flowchart TD
   `load_ic`, and `load_vc`. Per-format helpers remain convenience/internal
   wrappers; `load_huggingface_video_classification(...)` is internal-only.
 
-Loaders and writers are task/format/variant aware. **Validation is not:**
-`validate()` is currently implemented only for HMIE/Scale and raises
-`NotImplementedError` for non-HMIE formats.
+Loaders and writers are task/format/variant aware. **Validation is keyed by
+format only:** `validate()` looks up the validator registered for the format
+(`datamaite.validation.register_validator`). HMIE/Scale is the only registered
+validator; any other format raises `NotImplementedError` listing the formats
+that have one.
 
 ### Loader conventions
 
@@ -751,9 +764,9 @@ To support a new input format `foo`:
    `_io.resolve_path`, use shared image/video adapters, retain private runtime
    storage options on the returned dataset, and add local + `memory://` parity
    tests. Formats describe layouts, not S3/GCS/Azure behavior.
-6. Do **not** assume loader support implies validation support. Validation is
-   currently HMIE-only; add non-HMIE validators only as a deliberate separate
-   feature with docs and tests.
+6. Do **not** assume loader support implies validation support. HMIE is
+   currently the only registered validator; add non-HMIE validators only as a
+   deliberate separate feature with docs and tests.
 
 `FlatMp4Loader` in `_formats/flat_mp4/loader.py` is the video-only example for
 IR-3.3-S-1: it reads only immediate `.mp4` children (no nested discovery),
@@ -811,7 +824,7 @@ an HMIE-to-X path.
 Design points:
 
 - **Reuses, never re-walks.** Pairing comes from `discovery.py` and
-  parsing from `annotation_checks.check_annotation_schema` — the same
+  parsing from `annotation_io.parse_scale_annotation` — the same
   robust paths the validator uses (unwrapped-format handling, duplicate
   keys, size limits). It does not reimplement the notebook's
   `rglob("*CDAO*.json")` / `seq_mp4` assumptions.
@@ -924,8 +937,8 @@ actually consumable by MAITE tooling (dataloader + collation + iteration),
 not merely shaped right.
 
 `datamaite.maite` layout: `_mot.py` (`build_mot_item` — the MOT view),
-`_decode.py` (the pluggable `Decoder` protocol + PyAV backend), `_common.py`
-(numpy-array + datum-metadata helpers).
+`_decode.py` (the pluggable `Decoder` protocol + PyAV backend, defined in
+`_decoders/video.py`), `_common.py` (numpy-array + datum-metadata helpers).
 
 ## Writer architecture — `writers.py`
 
@@ -1145,15 +1158,16 @@ force an adapter back.
 
 The three MAITE-backed tasks above were verified against `maite` 0.9.5 (their
 protocol modules exist). OD/IC inputs are single images → they need an **image
-decoder** (PIL/opencv), distinct from MOT's PyAV video decoder. VC is explicitly
-not exposed as MAITE until a real protocol exists.
+decoder** (OpenCV, `_decoders/image.py`), distinct from MOT's PyAV video
+decoder. VC is explicitly not exposed as MAITE until a real protocol exists.
 
 The OD/IC image view's channel layout is a per-dataset option,
 `with_image_options(color_mode=...)`, in the same style as `with_mot_options`:
 `"rgb"` (default, `(3, H, W)` `uint8`), `"gray"` (`(1, H, W)`), or `"native"`
 (stored bands and dtype). It is stored on the dataset as `image_color_mode`
 and only changes what `ds[i]` / `get_input` decode, so source records,
-`write`, and `convert` are unaffected. Decoding lives in `maite/_image.py`:
+`write`, and `convert` are unaffected. `maite/_image.py` picks the mode, applies
+EXIF orientation and caches; the image decoder (`_decoders/image.py`) decodes:
 OpenCV handles encoded images, and in `"native"` mode `tifffile` handles the
 TIFFs OpenCV cannot read as stored (multispectral, SAR, and unusual sample
 types). SafeTensors tensors decode with numpy alone.
@@ -1214,7 +1228,8 @@ labels from box or clip-label presence).
 One wire format can serve multiple tasks (VisDrone → MOT or OD; HuggingFace →
 OD, IC, or VC), so `Task` is a separate enum from `DatasetFormat`, and the
 loader/writer registries key on the triple `(Task, DatasetFormat, variant)`.
-Validation remains HMIE-only. The `variant` axis is required because VisDrone's
+Validation goes through a separate registry keyed by format alone, and HMIE
+is its only validator. The `variant` axis is required because VisDrone's
 VID/MOT/DET layouts are otherwise indistinguishable (the current
 `DatasetFormat.VISDRONE_VIDEO` value already smuggled this discriminator into
 the format).

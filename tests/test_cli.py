@@ -354,6 +354,29 @@ class TestMultiBatchCLI:
         assert not any(f["check"] == "validate_crash" for f in clean_batch["findings"])
 
 
+class TestValidateFormatChoices:
+    def test_format_choices_come_from_validator_registry(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from datamaite import validation as validation_module
+        from datamaite._types import DatasetFormat
+
+        monkeypatch.setattr(
+            validation_module,
+            "available_validation_formats",
+            lambda: [DatasetFormat.COCO, DatasetFormat.HMIE],
+        )
+        with pytest.raises(SystemExit):
+            main(["validate", "--help"])
+        assert "--format {coco,hmie}" in capsys.readouterr().out
+
+    def test_unregistered_format_is_rejected(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        with pytest.raises(SystemExit) as exc:
+            main(["validate", str(tmp_path), "--format", "coco"])
+        assert exc.value.code == 2
+        assert "invalid choice: 'coco'" in capsys.readouterr().err
+
+
 class TestFindBatchDirs:
     def test_single_batch_returns_self(self, single_snippet_hmie: Path) -> None:
         from datamaite._cli import _find_batch_dirs
@@ -367,6 +390,17 @@ class TestFindBatchDirs:
         result = _find_batch_dirs(multi_batch_hmie)
         names = sorted(d.name for d in result)
         assert names == ["batch-a", "batch-b"]
+
+    def test_validator_without_batches_validates_root(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from datamaite import validation as validation_module
+        from datamaite._cli import _find_batch_dirs
+
+        class _NoBatches:
+            def find_batches(self, root: Path) -> list[Path]:
+                raise NotImplementedError(root)
+
+        monkeypatch.setattr(validation_module, "get_validator", lambda _fmt: _NoBatches())
+        assert _find_batch_dirs(tmp_path, "coco") == [tmp_path]
 
     def test_nonexistent_returns_empty(self, tmp_path: Path) -> None:
         from datamaite._cli import _find_batch_dirs

@@ -33,7 +33,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Any
 
-from datamaite._io import decode_image_path, list_files
+from datamaite._decoders import get_image_decoder
+from datamaite._io import list_files
 from datamaite._types import DatasetFormat
 from datamaite._upath import is_remote_path, storage_options_for, to_dataset_path
 from datamaite.loaders import Loader, register_loader
@@ -679,7 +680,7 @@ def _probe_images(frame_dir: Path, im_ext: str, *, enabled: bool, count_frames: 
 
         first = frame_paths[0]
         try:
-            image = decode_image_path(first)
+            image = get_image_decoder().decode_path(first)
         except ImportError:
             logger.warning("OpenCV not installed; skipping MOTChallenge image probing (install datamaite[fmv])")
             return _ImageProbe(frame_count=frame_count)

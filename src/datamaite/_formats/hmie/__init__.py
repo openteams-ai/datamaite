@@ -5,8 +5,13 @@
 - ``schema``: Pydantic models for Scale Video Playback annotation JSON
 - ``discovery``: walks the HMIE folder hierarchy and pairs annotations
   with their videos
+- ``annotation_io``: reads and parses annotation JSON (shared by loader
+  and validator)
 - ``annotation_checks``: annotation-file schema and per-track validators
-- ``video_checks``: PyAV-based video integrity probe + cached properties
+- ``validator``: the HMIE validator registered with
+  :mod:`datamaite.validation`
+- ``video_checks``: video integrity probe + cached properties (decoding via
+  ``datamaite._decoders``)
 - ``consistency_checks``: cross-validation between annotation and video
 - ``categories``: HMIE-specific grouping of findings into the 4
   requirement categories from issue #634 (structure, video, coverage,

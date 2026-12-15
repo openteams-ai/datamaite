@@ -31,7 +31,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from datamaite._formats.hmie.annotation_checks import _is_unwrapped_annotations, check_annotation_schema
+from datamaite._formats.hmie.annotation_io import _is_unwrapped_annotations, parse_scale_annotation
 from datamaite._formats.hmie.discovery import (
     _VIDEO_EXTENSIONS,
     SnippetPair,
@@ -230,8 +230,8 @@ def _looks_like_annotation(path: Path) -> bool:
     if not isinstance(data, dict):
         return False
     # Wrapped (task_id/response envelope) or the unwrapped track-dict form.
-    # Reuse the schema layer's predicate so "what is an unwrapped annotation"
-    # has one definition shared with check_annotation_schema.
+    # Reuse the parsing layer's predicate so "what is an unwrapped annotation"
+    # has one definition shared with parse_scale_annotation.
     if "response" in data or "task_id" in data:
         return True
     return _is_unwrapped_annotations(data)
@@ -250,7 +250,7 @@ def _load_sequence(
     ``require_video`` is set and the snippet has no usable video.
     """
     try:
-        _findings, annotation, _labels = check_annotation_schema(pair.annotation_path)
+        _findings, annotation = parse_scale_annotation(pair.annotation_path)
     except RecursionError:
         # Pathologically nested JSON exceeds the parser's recursion limit.
         # Best-effort load: skip-and-log rather than abort the whole load.
@@ -536,14 +536,19 @@ def _probe_for_load(video_path: Path | None) -> tuple[float, int, int, int] | No
     """Probe a video for (fps, frame_count, width, height), or None if unusable.
 
     Returns None when the path is absent, missing on disk, or cannot be
-    opened. Reuses the validator's :func:`probe_video`; integrity findings
-    are discarded -- loading only needs fps, frame count, and dimensions.
+    opened. Uses the video decoder's metadata probe: loading only needs fps,
+    frame count, and dimensions, so it runs none of the validator's frame
+    integrity checks.
     """
     if video_path is None or not video_path.exists():
         return None
-    from datamaite._formats.hmie.video_checks import probe_video
+    from datamaite._decoders import VideoBackendUnavailable, get_video_decoder
 
-    props, _findings = probe_video(video_path)
+    try:
+        props = get_video_decoder().probe(video_path)
+    except VideoBackendUnavailable as exc:
+        logger.warning("Cannot probe %s: %s", video_path, exc)
+        return None
     if not props.opened:
         return None
     return props.fps, props.frame_count, props.width, props.height

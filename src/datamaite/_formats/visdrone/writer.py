@@ -23,10 +23,11 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
 
+from datamaite._decoders import get_video_decoder, write_bgr_image
 from datamaite._formats._coerce import coerce_finite_float, coerce_int
 from datamaite._formats._fixed_taxonomy import ClassIdResolver, reject_unmatched_class_names, validate_class_map
 from datamaite._formats.visdrone.loader import _VISDRONE_CLASS_NAMES
-from datamaite._io import copy_resource, iter_video_frames, same_resource, source_path, write_cv_image
+from datamaite._io import copy_resource, same_resource, source_path
 from datamaite._types import DatasetFormat
 from datamaite._upath import to_dataset_path
 from datamaite.model import BoxAnnotation, BoxTrackDataset, VideoSequence, VisionDataset
@@ -394,9 +395,9 @@ def _extract_video_frames(  # pragma: no cover - optional OpenCV path covered by
         )
 
     outputs: dict[int, _FrameOutput] = {}
-    for frame_index, frame in enumerate(iter_video_frames(video_path)):
+    for frame_index, frame in enumerate(get_video_decoder().iter_frames(video_path)):
         dest_path = frame_dir / f"{frame_index + 1:07d}{image_extension}"
-        write_cv_image(dest_path, frame, image_extension)
+        write_bgr_image(dest_path, frame, image_extension)
         height, width = frame.shape[:2]
         outputs[frame_index] = _FrameOutput(
             frame_index=frame_index,

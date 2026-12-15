@@ -77,9 +77,9 @@ class TestMidAndLastFrameFailure:
         sampled index plus once each for the mid and last frame, so this
         controls exactly how far into that sequence decoding "fails".
         """
-        import datamaite._formats.hmie.video_checks as vc
+        import datamaite._decoders.video as video_decoder
 
-        real_decode_frame_at = vc._decode_frame_at
+        real_decode_frame_at = video_decoder._decode_frame_at
         call_count = 0
 
         def fake_decode_frame_at(container, stream, frame_index, fps):  # type: ignore[no-untyped-def]
@@ -89,7 +89,7 @@ class TestMidAndLastFrameFailure:
                 return None
             return real_decode_frame_at(container, stream, frame_index, fps)
 
-        monkeypatch.setattr(vc, "_decode_frame_at", fake_decode_frame_at)
+        monkeypatch.setattr(video_decoder, "_decode_frame_at", fake_decode_frame_at)
 
     def test_mid_frame_decode_failure(self, synthetic_video: Path, monkeypatch) -> None:
         """First-frame decode succeeds; every sampled/mid/last decode fails.
@@ -273,7 +273,7 @@ class TestProbeVideo:
 class TestSilenceAvLogging:
     def test_tolerates_av_without_logging(self) -> None:
         """Variant PyAV builds may omit the av.logging submodule."""
-        import datamaite._formats.hmie.video_checks as vc
+        import datamaite._decoders.video as vc
 
         class FakeAV:  # no .logging at all
             pass

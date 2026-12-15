@@ -20,7 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from datamaite._io import list_files, probe_video, resource_size
+from datamaite._decoders import get_video_decoder
+from datamaite._io import list_files, resource_size
 from datamaite._types import DatasetFormat
 from datamaite._upath import storage_options_for, to_dataset_path
 from datamaite.loaders import Loader, register_loader
@@ -157,7 +158,7 @@ def _load_video(video_path: Path, *, next_video_id: int) -> VideoSequence | None
 def _probe_mp4_video(video_path: Path) -> _VideoProbe:
     """Probe through the shared local/remote video adapter."""
     try:
-        details = probe_video(video_path)
+        details = get_video_decoder().probe_details(video_path)
     except (ImportError, OSError, ValueError) as exc:
         logger.warning("Skipping flat MP4 video after probe error %s: %s", video_path, exc)
         return _VideoProbe(opened=False)

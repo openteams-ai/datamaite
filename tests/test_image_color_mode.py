@@ -487,7 +487,7 @@ class TestNativeTiff:
 
         path = tmp_path / "big.tif"
         tifffile.imwrite(path, np.zeros((2, H, W), dtype=np.float64), planarconfig="separate", compression="zlib")
-        monkeypatch.setattr("datamaite.maite._image.MAX_ENCODED_IMAGE_BYTES", 2 * H * W * 8 - 1)
+        monkeypatch.setattr("datamaite._decoders.image.MAX_ENCODED_IMAGE_BYTES", 2 * H * W * 8 - 1)
         with pytest.raises(OSError, match="byte cap"):
             _decode(_record(path), color_mode="native")
 

@@ -337,9 +337,9 @@ class TestWorkerCrashResilience:
         root = default_happy_dataset(tmp_path / "hmie")
 
         # Monkeypatch _validate_pair to raise on the first pair only
-        from datamaite import validation as validation_module
+        from datamaite._formats.hmie import validator as hmie_validator_module
 
-        original_validate_pair = validation_module._validate_pair
+        original_validate_pair = hmie_validator_module._validate_pair
         crashed = {"count": 0}
 
         def flaky_validate_pair(ann_path, video_path, *, check_video):  # type: ignore[no-untyped-def]
@@ -349,7 +349,7 @@ class TestWorkerCrashResilience:
                 raise RuntimeError(msg)
             return original_validate_pair(ann_path, video_path, check_video=check_video)
 
-        monkeypatch.setattr(validation_module, "_validate_pair", flaky_validate_pair)
+        monkeypatch.setattr(hmie_validator_module, "_validate_pair", flaky_validate_pair)
 
         # Serial path (workers=1) -- must not raise
         result = validate(root, check_video_integrity=False, workers=1)

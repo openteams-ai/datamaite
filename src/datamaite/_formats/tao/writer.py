@@ -25,14 +25,13 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from datamaite._decoders import get_video_decoder, write_bgr_image
 from datamaite._io import (
     copy_resource,
     is_within,
-    iter_video_frames,
     remove_resource,
     same_resource,
     source_path,
-    write_cv_image,
 )
 from datamaite._types import DatasetFormat
 from datamaite._upath import to_dataset_path
@@ -596,10 +595,10 @@ def _extract_video_frames(
         )
 
     outputs: dict[int, _FrameOutput] = {}
-    for frame_index, frame in enumerate(iter_video_frames(video_path)):
+    for frame_index, frame in enumerate(get_video_decoder().iter_frames(video_path)):
         file_name = _generated_frame_file_name(split, video_id, sequence_name, frame_index, generated_extension)
         dest_path = dest / "frames" / file_name
-        write_cv_image(dest_path, frame, generated_extension)
+        write_bgr_image(dest_path, frame, generated_extension)
         height, width = frame.shape[:2]
         outputs[frame_index] = _FrameOutput(
             frame_index=frame_index,

@@ -64,6 +64,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no splits is still one `instances.json`. A custom `annotation_file_name`
   names that one file only: with splits it is not used, with a warning, as the
   loader reads only `instances*.json` files back.
+- Image and video decoding go through one private interface,
+  `datamaite._decoders` (#170): formats, validation, I/O and the MAITE views
+  get an image or video decoder instead of importing OpenCV, PyAV or tifffile,
+  and HMIE video checks read frames through the video decoder. Decoded pixels,
+  probe results and findings are unchanged.
+- `validate()`, `validate_annotation()`, `validate_batches()` and the
+  `datamaite validate` CLI dispatch through a validator registry keyed by
+  format (#168). HMIE is the only registered validator, and its results are
+  unchanged. A format without a validator raises `NotImplementedError` that
+  lists the formats with one. The HMIE loader no longer imports validation
+  code: with `require_video=True` it reads fps, frame count and size from the
+  video decoder's metadata probe instead of running the validator's frame
+  integrity checks, so it no longer skips a video whose metadata reads but
+  whose sample frames fail to decode; `validate()` still reports those.
 
 ### Fixed
 

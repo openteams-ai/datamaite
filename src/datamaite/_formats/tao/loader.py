@@ -26,7 +26,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from datamaite._io import decode_image_path, is_within
+from datamaite._decoders import get_image_decoder
+from datamaite._io import is_within
 from datamaite._types import DatasetFormat
 from datamaite._upath import storage_options_for, to_dataset_path
 from datamaite.loaders import Loader, register_loader
@@ -634,7 +635,7 @@ def _probe_image(path: Path | None) -> tuple[int, int] | None:
     if path is None:
         return None
     try:
-        image = decode_image_path(path)
+        image = get_image_decoder().decode_path(path)
     except ImportError:
         logger.warning("OpenCV not installed; skipping TAO image probing (install datamaite[fmv])")
         return None

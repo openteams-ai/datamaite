@@ -1,34 +1,21 @@
-"""Video integrity checks for HMIE/Scale datasets."""
+"""Video integrity checks for HMIE/Scale datasets.
+
+The checks decide what counts as a broken video; the default video decoder
+(:func:`datamaite._decoders.get_video_decoder`) opens it once and reads the
+metadata and frames they inspect.
+"""
 
 from __future__ import annotations
 
-import contextlib
 import logging
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
-from datamaite._io import open_av_container
+from datamaite._decoders import VideoBackendUnavailable, VideoHandle, VideoProperties, get_video_decoder
 from datamaite._types import Finding, Severity
 
+__all__ = ["VideoProperties", "probe_video"]
+
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class VideoProperties:
-    """Cached video metadata read from a single av.open() container.
-
-    Avoids the double-open cost when both integrity and consistency
-    checks need the same video. At 60K datasets this saves ~100 min.
-    """
-
-    path: Path
-    opened: bool
-    fps: float = 0.0
-    frame_count: int = 0
-    width: int = 0
-    height: int = 0
-    first_frame_decodable: bool = False
 
 
 # Frame sampling parameters -- tuned for cheap FMV quality probes.
@@ -50,40 +37,6 @@ _FLAT_FRAME_STD_THRESHOLD = 1.0
 # not fail an otherwise-valid snippet.
 _FLAT_FRAME_FAIL_RATIO = 0.5
 
-# Block size handed to fsspec when opening a remote video for probing.
-# fsspec's default 5 MiB read-ahead over-fetches badly on the probe's
-# seek-heavy access pattern (measured >100% of file size on ~90 MB clips;
-# see tools/probe_bench/README.md); a 1 MiB block bounds a whole probe to
-# ~13 MB regardless of file size.
-_REMOTE_READ_BLOCK_SIZE = 1 << 20
-
-_av_silenced = False
-
-
-def _silence_av_logging(av) -> None:  # type: ignore[no-untyped-def]
-    """Set PyAV/FFmpeg log level to PANIC once per process. Idempotent.
-
-    FFmpeg writes decoder warnings straight to stderr. At tens of
-    thousands of pairs with any corrupt videos, that makes CLI output
-    unreadable; the findings carry the signal instead.
-
-    ``av.logging.PANIC`` is the highest FFmpeg log-level threshold (only
-    unrecoverable-crash messages pass it), used here purely to suppress
-    decoder warning noise. The setting is process-wide, global FFmpeg/PyAV
-    state, not scoped to this probe -- it also silences log output for any
-    other PyAV consumer running in the same process (e.g. a notebook cell
-    or another library opening containers alongside datamaite).
-    """
-    global _av_silenced
-    if _av_silenced:
-        return
-    logging_mod = getattr(av, "logging", None)
-    set_level = getattr(logging_mod, "set_level", None) if logging_mod is not None else None
-    panic = getattr(logging_mod, "PANIC", None) if logging_mod is not None else None
-    if set_level is not None and panic is not None:
-        set_level(panic)
-    _av_silenced = True
-
 
 def probe_video(video_path: Path) -> tuple[VideoProperties, list[Finding]]:
     """Open a video once and extract cached properties plus integrity findings.
@@ -93,57 +46,32 @@ def probe_video(video_path: Path) -> tuple[VideoProperties, list[Finding]]:
     to check_video_annotation_consistency() to avoid a second open.
 
     Frame-level integrity checks (stuck/black frames, mid-video decode,
-    last-frame decode) are performed here while the capture is already open.
+    last-frame decode) are performed here while the video is already open.
 
     ``video_path`` may be a remote ``UPath`` (``s3://``, ``gs://``,
-    ``az://``): the probe streams the container through a seekable fsspec
-    file object, transferring only the ranges it reads in 1 MiB blocks
-    (``_REMOTE_READ_BLOCK_SIZE``). Findings always report the logical
-    dataset path.
+    ``az://``): the decoder streams the container through a seekable fsspec
+    file object, transferring only the ranges it reads in 1 MiB blocks.
+    Findings always report the logical dataset path.
 
     Requires the ``fmv`` extra: pip install datamaite[fmv]
     """
     findings: list[Finding] = []
 
     try:
-        import av  # type: ignore[import-untyped]
-    except ImportError:
+        handle = get_video_decoder().open_video(video_path)
+    except VideoBackendUnavailable as exc:
         findings.append(
             Finding(
                 severity=Severity.WARNING,
                 path=video_path,
                 check="video_dependency",
-                message="av (PyAV) not installed; install datamaite[fmv] to run video checks",
+                message=str(exc),
             )
         )
         return VideoProperties(path=video_path, opened=False), findings
-
-    _silence_av_logging(av)
-
-    props = _probe_with_container(av, video_path, findings)
-    if not props.opened:
-        return props, findings
-
-    _append_metadata_findings(props, findings)
-    return props, findings
-
-
-def _probe_with_container(av, video_path: Path, findings: list[Finding]) -> VideoProperties:  # type: ignore[no-untyped-def]
-    """Open the video with av.open and collect raw properties.
-
-    Returns an un-opened VideoProperties when the container cannot open or
-    throws while reading metadata. Frame-sample and mid/last-frame
-    integrity checks run here while the container is still open.
-    """
-    source: Any = None
-    container = None
-    try:
-        container, source = open_av_container(av, video_path, block_size=_REMOTE_READ_BLOCK_SIZE)
     except Exception:
         # Bad bytes, missing remote object, or transport failure: all
         # collapse to "cannot open", mirroring the old capture semantics.
-        if source is not None and hasattr(source, "close"):
-            source.close()
         findings.append(
             Finding(
                 severity=Severity.ERROR,
@@ -152,11 +80,27 @@ def _probe_with_container(av, video_path: Path, findings: list[Finding]) -> Vide
                 message="Cannot open video file",
             )
         )
-        return VideoProperties(path=video_path, opened=False)
+        return VideoProperties(path=video_path, opened=False), findings
 
+    with handle:
+        props = _probe_with_handle(handle, video_path, findings)
+    if not props.opened:
+        return props, findings
+
+    _append_metadata_findings(props, findings)
+    return props, findings
+
+
+def _probe_with_handle(handle: VideoHandle, video_path: Path, findings: list[Finding]) -> VideoProperties:
+    """Read properties and run the frame checks on an open video.
+
+    Returns an un-opened VideoProperties when the file has no video stream
+    or throws while reading metadata. Frame-sample and mid/last-frame
+    integrity checks run here while the video is still open.
+    """
     try:
-        stream = next((s for s in container.streams if s.type == "video"), None)
-        if stream is None:
+        props = handle.properties()
+        if not props.opened:
             findings.append(
                 Finding(
                     severity=Severity.ERROR,
@@ -165,23 +109,12 @@ def _probe_with_container(av, video_path: Path, findings: list[Finding]) -> Vide
                     message="Cannot open video file",
                 )
             )
-            return VideoProperties(path=video_path, opened=False)
+            return props
 
-        fps = float(stream.average_rate) if stream.average_rate else 0.0
-        frame_count = int(stream.frames or 0)
-        if frame_count <= 0 and stream.duration is not None and stream.time_base is not None and fps > 0:
-            # Some containers omit the frame count; derive it from duration.
-            frame_count = int(float(stream.duration * stream.time_base) * fps)
-        width = int(stream.codec_context.width or 0)
-        height = int(stream.codec_context.height or 0)
-
-        first_frame = next(container.decode(stream), None)
-        first_frame_decodable = first_frame is not None
-
-        _check_frame_samples(container, stream, video_path, frame_count, fps, findings)
-        _check_mid_and_last_frame(container, stream, video_path, frame_count, fps, findings)
+        _check_frame_samples(handle, video_path, props.frame_count, findings)
+        _check_mid_and_last_frame(handle, video_path, props.frame_count, findings)
     except Exception as e:
-        # PyAV raises on malformed containers, OSError on flaky transports,
+        # Decoders raise on malformed containers, OSError on flaky transports,
         # etc. Surface it as a finding instead of letting the worker crash
         # -- a single bad video must not kill a whole 60K-pair run.
         findings.append(
@@ -193,21 +126,7 @@ def _probe_with_container(av, video_path: Path, findings: list[Finding]) -> Vide
             )
         )
         return VideoProperties(path=video_path, opened=False)
-    finally:
-        with contextlib.suppress(Exception):
-            container.close()
-        if hasattr(source, "close"):
-            source.close()
-
-    return VideoProperties(
-        path=video_path,
-        opened=True,
-        fps=fps,
-        frame_count=frame_count,
-        width=width,
-        height=height,
-        first_frame_decodable=first_frame_decodable,
-    )
+    return props
 
 
 def _append_metadata_findings(props: VideoProperties, findings: list[Finding]) -> None:
@@ -253,30 +172,10 @@ def _append_metadata_findings(props: VideoProperties, findings: list[Finding]) -
         )
 
 
-def _decode_frame_at(container, stream, frame_index: int, fps: float):  # type: ignore[no-untyped-def]
-    """Seek near ``frame_index`` and decode the next frame, or None.
-
-    PyAV seeks land on the nearest preceding keyframe, not the exact
-    frame index; the first decoded frame after the seek stands in for the
-    requested index. That's inherent to keyframe-based seeking over the
-    same FFmpeg decoder underneath (codec-dependent granularity), which
-    is why the mid/last checks are WARNING-level.
-    """
-    if fps <= 0 or stream.time_base is None:
-        return None
-    try:
-        container.seek(int(frame_index / fps / stream.time_base), stream=stream)
-        return next(container.decode(stream), None)
-    except Exception:
-        return None
-
-
 def _check_frame_samples(
-    container,  # type: ignore[no-untyped-def]
-    stream,  # type: ignore[no-untyped-def]
+    handle: VideoHandle,
     video_path: Path,
     frame_count: int,
-    fps: float,
     findings: list[Finding],
 ) -> None:
     """Sample frames across the video and flag stuck/black/flat content.
@@ -306,11 +205,10 @@ def _check_frame_samples(
     flat_count = 0
     sampled_count = 0
     for idx in sample_indices:
-        frame = _decode_frame_at(container, stream, idx, fps)
-        if frame is None:
+        pixels = handle.frame_at(idx)
+        if pixels is None:
             continue
         sampled_count += 1
-        pixels = frame.to_ndarray(format="bgr24")
         if float(np.std(pixels[::4, ::4])) < _FLAT_FRAME_STD_THRESHOLD:
             flat_count += 1
 
@@ -333,11 +231,9 @@ def _check_frame_samples(
 
 
 def _check_mid_and_last_frame(
-    container,  # type: ignore[no-untyped-def]
-    stream,  # type: ignore[no-untyped-def]
+    handle: VideoHandle,
     video_path: Path,
     frame_count: int,
-    fps: float,
     findings: list[Finding],
 ) -> None:
     """Verify that the middle and last frames of the video can be decoded.
@@ -361,8 +257,7 @@ def _check_mid_and_last_frame(
     mid_idx = frame_count // 2
     last_idx = frame_count - 1
 
-    frame = _decode_frame_at(container, stream, mid_idx, fps)
-    if frame is None:
+    if not handle.decodes_at(mid_idx):
         findings.append(
             Finding(
                 severity=Severity.WARNING,
@@ -372,8 +267,7 @@ def _check_mid_and_last_frame(
             )
         )
 
-    frame = _decode_frame_at(container, stream, last_idx, fps)
-    if frame is None:
+    if not handle.decodes_at(last_idx):
         findings.append(
             Finding(
                 severity=Severity.WARNING,

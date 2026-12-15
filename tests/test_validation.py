@@ -157,9 +157,9 @@ class TestParallelWorkerCrash:
             ],
         )
 
-        from datamaite import validation as validation_module
+        from datamaite._formats.hmie import validator as hmie_validator_module
 
-        monkeypatch.setattr(validation_module, "_safe_validate_pair", _raise_in_worker)
+        monkeypatch.setattr(hmie_validator_module, "_safe_validate_pair", _raise_in_worker)
 
         result = validate(root, check_video_integrity=False, workers=2)
 
@@ -203,9 +203,9 @@ class TestParallelWorkerCrash:
             ],
         )
 
-        from datamaite import validation as validation_module
+        from datamaite._formats.hmie import validator as hmie_validator_module
 
-        monkeypatch.setattr(validation_module, "_safe_validate_pair", _raise_in_worker)
+        monkeypatch.setattr(hmie_validator_module, "_safe_validate_pair", _raise_in_worker)
 
         result = validate(root, check_video_integrity=False, workers=2)
         # All labels come from successfully-validated pairs. If every
@@ -467,3 +467,132 @@ class TestCloudValidation:
         hit_paths = [str(f.path) for f in second.findings if f.check == "video_open"]
         assert hit_paths
         assert all(p.startswith("memory://") for p in hit_paths)
+
+
+class TestValidatorRegistry:
+    """The validator registry behind validate(), validate_annotation() and validate_batches()."""
+
+    @pytest.fixture
+    def isolated_registry(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Let a test register validators without leaking them into other tests."""
+        from datamaite import validation as validation_module
+
+        validation_module._ensure_builtin_validators()
+        monkeypatch.setattr(validation_module, "_VALIDATORS", dict(validation_module._VALIDATORS))
+
+    def test_hmie_is_registered(self) -> None:
+        from datamaite._formats.hmie.validator import HmieValidator
+        from datamaite.validation import available_validation_formats, get_validator
+
+        assert available_validation_formats() == [DatasetFormat.HMIE]
+        assert isinstance(get_validator("hmie"), HmieValidator)
+        assert isinstance(get_validator(DatasetFormat.HMIE), HmieValidator)
+
+    def test_unregistered_format_error_lists_supported_formats(self, tmp_path: Path) -> None:
+        with pytest.raises(NotImplementedError, match=r"'coco'.*Formats with a validator: hmie"):
+            validate(tmp_path, dataset_format="coco")
+        with pytest.raises(NotImplementedError, match=r"'coco'.*Formats with a validator: hmie"):
+            validate_annotation(tmp_path / "a.json", dataset_format="coco")
+        with pytest.raises(NotImplementedError, match=r"'coco'.*Formats with a validator: hmie"):
+            list(validate_batches(tmp_path, dataset_format="coco"))
+
+    @pytest.mark.usefixtures("isolated_registry")
+    def test_registered_validator_is_dispatched(self, tmp_path: Path) -> None:
+        from collections.abc import Iterator
+
+        from datamaite._types import ValidationResult
+        from datamaite.validation import Validator, available_validation_formats, register_validator
+
+        calls: list[tuple[str, Path, dict]] = []
+
+        def _result(path: Path) -> ValidationResult:
+            return ValidationResult(
+                dataset_path=path,
+                dataset_format=DatasetFormat.COCO,
+                passed=True,
+                findings=[],
+                label_histogram=Counter(),
+            )
+
+        @register_validator
+        class DummyCocoValidator(Validator):
+            format = DatasetFormat.COCO
+
+            def validate(self, path: Path, **options: object) -> ValidationResult:
+                calls.append(("validate", path, options))
+                return _result(path)
+
+            def validate_annotation(
+                self, annotation_path: Path, video_path: Path | None, **options: object
+            ) -> ValidationResult:
+                calls.append(("validate_annotation", annotation_path, {"video_path": video_path, **options}))
+                return _result(annotation_path)
+
+            def find_batches(self, root: Path) -> list[Path]:
+                return [root / "b1", root / "b2"]
+
+        assert DatasetFormat.COCO in available_validation_formats()
+
+        result = validate(str(tmp_path), dataset_format="coco", check_video_integrity=False, workers=1)
+        assert result.dataset_format == DatasetFormat.COCO
+        assert calls[-1][0] == "validate"
+        assert calls[-1][1] == tmp_path
+        assert calls[-1][2]["check_video_integrity"] is False
+        assert calls[-1][2]["workers"] == 1
+
+        validate_annotation(tmp_path / "a.json", dataset_format=DatasetFormat.COCO)
+        assert calls[-1][:2] == ("validate_annotation", tmp_path / "a.json")
+
+        batches: Iterator[tuple[Path, ValidationResult]] = validate_batches(tmp_path, dataset_format="coco")
+        assert [p for p, _ in batches] == [tmp_path / "b1", tmp_path / "b2"]
+
+    @pytest.mark.usefixtures("isolated_registry")
+    def test_optional_hooks_default_to_not_implemented(self, tmp_path: Path) -> None:
+        from datamaite._types import ValidationResult
+        from datamaite.validation import Validator, register_validator
+
+        @register_validator
+        class MinimalValidator(Validator):
+            format = DatasetFormat.TAO
+
+            def validate(self, path: Path, **options: object) -> ValidationResult:  # noqa: ARG002 - never called
+                raise AssertionError
+
+        with pytest.raises(NotImplementedError, match="Annotation validation for format 'tao'"):
+            validate_annotation(tmp_path / "a.json", dataset_format="tao")
+        with pytest.raises(NotImplementedError, match="Batch discovery for format 'tao'"):
+            list(validate_batches(tmp_path, dataset_format="tao"))
+
+    @pytest.mark.usefixtures("isolated_registry")
+    def test_duplicate_registration_raises(self) -> None:
+        from datamaite._types import ValidationResult
+        from datamaite.validation import Validator, register_validator
+
+        class OtherHmieValidator(Validator):
+            format = DatasetFormat.HMIE
+
+            def validate(self, path: Path, **options: object) -> ValidationResult:  # noqa: ARG002 - never called
+                raise AssertionError
+
+        with pytest.raises(ValueError, match="already registered for 'hmie': HmieValidator"):
+            register_validator(OtherHmieValidator)
+
+    @pytest.mark.usefixtures("isolated_registry")
+    def test_reregistering_same_class_is_idempotent(self) -> None:
+        from datamaite._formats.hmie.validator import HmieValidator
+        from datamaite.validation import get_validator, register_validator
+
+        assert register_validator(HmieValidator) is HmieValidator
+        assert isinstance(get_validator("hmie"), HmieValidator)
+
+    @pytest.mark.usefixtures("isolated_registry")
+    def test_validator_without_format_is_rejected(self) -> None:
+        from datamaite._types import ValidationResult
+        from datamaite.validation import Validator, register_validator
+
+        class NoFormatValidator(Validator):
+            def validate(self, path: Path, **options: object) -> ValidationResult:  # noqa: ARG002 - never called
+                raise AssertionError
+
+        with pytest.raises(TypeError, match="must set `format`"):
+            register_validator(NoFormatValidator)
