@@ -345,6 +345,19 @@ class TestOdDatumMetadataExtras:
         sample = ImageObjectDetectionSample(image_id=1, width=2, height=2, metadata={"file_name": 42})
         assert "file_name" not in od_metadata(sample)
 
+    def test_area_is_listed_only_when_every_box_has_one(self) -> None:
+        # A box with no area would leave a gap that is not a number, so ``area``
+        # is left out; the crowd flags are still listed.
+        from datamaite.maite._od import od_metadata
+
+        boxes = (
+            ObjectDetectionAnnotation(bbox=(0.0, 0.0, 2.0, 2.0), area=3.0, iscrowd=1),
+            ObjectDetectionAnnotation(bbox=(0.0, 0.0, 2.0, 2.0)),
+        )
+        meta = od_metadata(ImageObjectDetectionSample(image_id=1, width=4, height=4, detections=boxes))
+        assert meta["iscrowd"] == [1, 0]
+        assert "area" not in meta
+
     def test_bare_sample_metadata_is_exactly_id_height_width(self, tmp_path) -> None:
         cv2 = pytest.importorskip("cv2")
         import numpy as np

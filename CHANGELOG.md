@@ -48,6 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   slow work can fail fast on a destination `write()` would refuse (#169).
   `convert()` now uses it and is built only from public `load()` and `write()`;
   its errors are unchanged.
+- Object-detection MAITE datum metadata lists each box's COCO `iscrowd` and
+  `area`, in the order of `target.boxes`, so metrics such as COCO mAP can skip
+  crowd regions and size objects as COCO does. `area` is the source's value
+  and is listed only when every box in the image has one. Formats with no
+  area or crowd flag, such as YOLO and VisDrone, add neither key.
 
 ### Changed
 

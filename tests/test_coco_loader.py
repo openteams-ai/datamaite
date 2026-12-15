@@ -363,6 +363,29 @@ class TestCocoDatumMetadata:
             "http://c/x",
         )
 
+    def test_iscrowd_and_area_are_listed_per_box(self, tmp_path: Path) -> None:
+        payload = _coco()
+        payload["annotations"] = [
+            {"id": 1, "image_id": 100, "category_id": 1, "bbox": [10, 20, 30, 40], "area": 700.5, "iscrowd": 0},
+            {"id": 2, "image_id": 100, "category_id": 1, "bbox": [0, 0, 0, 5], "area": 1, "iscrowd": 0},  # dropped
+            {"id": 3, "image_id": 100, "category_id": 1, "bbox": [50, 50, 100, 80], "area": 6400, "iscrowd": 1},
+            {"id": 4, "image_id": 100, "category_id": 3, "bbox": [5, 5, 10, 10], "area": 64, "iscrowd": 0},
+        ]
+        _write(tmp_path, payload)
+        ds = load_od(tmp_path, dataset_format="coco")
+        index = next(i for i, s in enumerate(ds.iter_samples()) if s.image_id == 100)
+        target, meta = ds.get_target(index), ds.get_metadata(index)
+
+        # The zero-width box is not in the target, the crowd box is, and both
+        # lists follow the target's boxes. COCO's area is the source value, not
+        # the box's width times height.
+        assert target.boxes.tolist() == [[10, 20, 40, 60], [50, 50, 150, 130], [5, 5, 15, 15]]
+        assert meta["iscrowd"] == [0, 1, 0]
+        assert meta["area"] == [700.5, 6400, 64]
+        empty = next(i for i, s in enumerate(ds.iter_samples()) if s.image_id == 101)
+        assert "iscrowd" not in ds.get_metadata(empty)
+        assert "area" not in ds.get_metadata(empty)
+
 
 class TestSplitFiles:
     """#131 case 4: one ``instances_<split>.json`` per split, each image's split from its file name."""

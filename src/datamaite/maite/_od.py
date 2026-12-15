@@ -39,10 +39,11 @@ class OdDatumMetadata(TypedDict, extra_items=Any):
 
     ``id``/``height``/``width`` are always present; ``file_name`` when the
     source has one. Format passthrough keys (COCO ``license``/``coco_url``,
-    VisDrone ``occlusion``, ...) and per-box attribute lists vary by format, so
-    they are not declared; ``extra_items=Any`` (PEP 728) lets type checkers
-    read them as ``Any`` instead of rejecting them. Assignable to MAITE's
-    ``DatumMetadata`` (a structural TypedDict with only ``id`` required).
+    VisDrone ``occlusion``, ...) and per-box lists (attributes, COCO
+    ``iscrowd``/``area``) vary by format, so they are not declared;
+    ``extra_items=Any`` (PEP 728) lets type checkers read them as ``Any``
+    instead of rejecting them. Assignable to MAITE's ``DatumMetadata`` (a
+    structural TypedDict with only ``id`` required).
     """
 
     id: int | str
@@ -99,6 +100,23 @@ def _detection_attributes(dets: Sequence[ObjectDetectionAnnotation]) -> dict[str
     return {key: [d.attributes.get(key) for d in dets] for key in keys}
 
 
+def _crowd_and_area(dets: Sequence[ObjectDetectionAnnotation]) -> dict[str, list[Any]]:
+    """COCO ``iscrowd`` and ``area`` as flat lists index-aligned to ``target.boxes``.
+
+    Skipped when no box has a source ``area`` or is a crowd region, so a format
+    with neither (YOLO, VisDrone) adds nothing. If it is present in any box,
+    ``iscrowd`` will have a value propagated for every box. ``area`` is the source's
+    value (COCO: the segmentation area, not the box's) and is listed only when every
+    box has one.
+    """
+    if not any(d.iscrowd or d.area is not None for d in dets):
+        return {}
+    fields: dict[str, list[Any]] = {"iscrowd": [d.iscrowd for d in dets]}
+    if all(d.area is not None for d in dets):
+        fields["area"] = [d.area for d in dets]
+    return fields
+
+
 def od_input(
     sample: ImageObjectDetectionSample,
     *,
@@ -146,6 +164,7 @@ def od_metadata(
     # reads them as per-object factors (a per-box key wins over a same-named
     # per-image passthrough key).
     meta.update(_detection_attributes(sample.detections))
+    meta.update(_crowd_and_area(sample.detections))
     if sample.file_name is not None:
         meta["file_name"] = sample.file_name
     else:
